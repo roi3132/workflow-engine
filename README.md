@@ -37,6 +37,9 @@ The demo runs five workflows using mock actions only:
 5. A failed grant update selects a failure email; `anyOf` and `always` demonstrate
    notification and completion branches.
 
+Each example first prints every step’s ID, action, prerequisites, and dependency
+policy, followed by execution logs and the result (including skipped steps).
+
 Short simulated delays make overlapping actions visible: both final emails print
 `START` before either prints `DONE` in the success example. Each run prints its
 structured result. The failure example is intentional and returns a failed result;

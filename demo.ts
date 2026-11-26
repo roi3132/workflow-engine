@@ -70,15 +70,33 @@ function demoHandlers(failGrantUpdate = false): ActionHandlers {
   };
 }
 
+async function runDemo(title: string, definition: Workflow, engine: WorkflowEngine): Promise<void> {
+  console.log(`\n${title}\n`);
+  console.log("DEPENDENCIES (step IDs; array order does not control execution):");
+  for (const step of definition.steps) {
+    const action = step.type === "sendEmail"
+      ? `email to ${step.inputs.to}: ${step.inputs.subject}`
+      : `grant update: ${step.inputs.grantId}`;
+    const dependency = step.dependsOn.length === 0
+      ? "no dependencies — can start immediately"
+      : `depends on [${step.dependsOn.join(", ")}]`;
+    console.log(`  ${step.id} (${action})`);
+    console.log(`    ${dependency}; policy: ${step.dependencyPolicy ?? "allSucceeded"}`);
+  }
+  console.log("\nPolicies: allSucceeded = all succeed; onFailure = all finish and at least one fails;");
+  console.log("          always = all finish, whatever their outcome; anyOf = at least one succeeds.");
+  console.log("\nEXECUTION:");
+  const result = await engine.run(definition);
+  console.log("\nRESULT (including skipped steps):");
+  console.log(JSON.stringify(result, null, 2));
+}
+
 const engine = new WorkflowEngine(demoHandlers());
-console.log("\nASSIGNMENT EXAMPLE 1: three grants → one email\n");
-console.log(JSON.stringify(await engine.run(threeGrantsThenEmail), null, 2));
+await runDemo("ASSIGNMENT EXAMPLE 1: three grants → one email", threeGrantsThenEmail, engine);
 
-console.log("\nASSIGNMENT EXAMPLE 2: two emails → one grant\n");
-console.log(JSON.stringify(await engine.run(twoEmailsThenGrant), null, 2));
+await runDemo("ASSIGNMENT EXAMPLE 2: two emails → one grant", twoEmailsThenGrant, engine);
 
-console.log("\nSUCCESS EXAMPLE: Roi → grant → Roi and Einav\n");
-console.log(JSON.stringify(await engine.run(workflow), null, 2));
+await runDemo("SUCCESS EXAMPLE: Roi → grant → Roi and Einav", workflow, engine);
 
 // An independent branch should still succeed when the grant update fails.
 // Both emails that depend on the grant update will instead be skipped.
@@ -98,9 +116,7 @@ const failureWorkflow: Workflow = {
   ],
 };
 
-console.log("\nFAILURE EXAMPLE: grant fails; independent email succeeds\n");
 const failingEngine = new WorkflowEngine(demoHandlers(true));
-console.log(JSON.stringify(await failingEngine.run(failureWorkflow), null, 2));
+await runDemo("FAILURE EXAMPLE: grant fails; independent email succeeds", failureWorkflow, failingEngine);
 
-console.log("\nCONDITIONAL EXAMPLE: failure notification, anyOf, and always\n");
-console.log(JSON.stringify(await failingEngine.run(conditionalBranches), null, 2));
+await runDemo("CONDITIONAL EXAMPLE: failure notification, anyOf, and always", conditionalBranches, failingEngine);
