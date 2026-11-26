@@ -5,6 +5,41 @@ Users choose each step’s action, prerequisites, and dependency policy. Indepen
 steps run concurrently; failures are recorded and conditional branches determine
 which downstream steps run.
 
+## Architecture
+
+```mermaid
+flowchart TD
+    Definition["Workflow definition<br/>Steps, inputs, dependencies, policies"]
+    Validation["Validation<br/>Check inputs, references, and cycles"]
+
+    subgraph Engine["Workflow engine — in memory"]
+        Scheduler["Scheduler<br/>Update counters and evaluate policies"]
+        Ready["Ready queue<br/>Start eligible steps concurrently"]
+        Completion["Execution state and completion queue<br/>Record success, failure, or skip"]
+    end
+
+    Email["Mock email handler"]
+    Grant["Mock grant-status handler"]
+    Result["Workflow result<br/>Overall status and per-step results"]
+
+    Definition --> Validation
+    Validation --> Scheduler
+    Scheduler --> Ready
+    Ready --> Email
+    Ready --> Grant
+    Email -->|Success or failure| Completion
+    Grant -->|Success or failure| Completion
+    Scheduler -->|Skip impossible branches| Completion
+    Completion -->|Update direct dependents| Scheduler
+    Completion -->|All steps finished| Result
+```
+
+This diagram shows the implemented single-process engine. Definitions declare
+`dependsOn` links; the scheduler builds a reverse map of direct dependents so each
+completion updates only affected steps. Both queues and all execution state are
+local to one run. The production design later in this document is a proposed
+extension.
+
 ## Requirements and setup
 
 - Node.js 22.6.0 or newer, with npm.
@@ -62,6 +97,10 @@ npm run typecheck  # Check TypeScript types without generating JavaScript files.
 npm test           # Run all tests in test/.
 npm run check      # Run type checking followed by the tests.
 ```
+
+[GitHub Actions](.github/workflows/ci.yml) runs `npm ci` and `npm run check`
+on every push and pull request, using Node.js 22 on Ubuntu. The same checks can
+be run locally with the commands above.
 
 The local TypeScript compiler (`tsc`) checks the source using the strict settings
 in `tsconfig.json`. `@types/node` describes Node.js APIs to the compiler.
