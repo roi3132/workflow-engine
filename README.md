@@ -1,8 +1,9 @@
 # Slice workflow engine
 
 A small TypeScript workflow engine with mock email and grant-status actions.
-Steps start when all their dependencies succeed. Independent steps can run
-concurrently; failed or skipped dependencies cause downstream steps to be skipped.
+Users choose each step’s action, prerequisites, and dependency policy. Independent
+steps run concurrently; failures are recorded and conditional branches determine
+which downstream steps run.
 
 ## Requirements and setup
 
@@ -26,13 +27,15 @@ lockfile with the project.
 npm run demo
 ```
 
-The demo runs four workflows using mock actions only:
+The demo runs five workflows using mock actions only:
 
 1. Three concurrent grant updates → one email, waiting for all three updates.
 2. Two concurrent emails → one grant update, waiting for both emails.
 3. Email Roi → update a grant → email Roi and Einav concurrently.
 4. The same chain with a simulated grant-update failure, plus an independent
    email. The two dependent emails are skipped, and the independent email succeeds.
+5. A failed grant update selects a failure email; `anyOf` and `always` demonstrate
+   notification and completion branches.
 
 Short simulated delays make overlapping actions visible: both final emails print
 `START` before either prints `DONE` in the success example. Each run prints its
@@ -41,12 +44,13 @@ it does not crash the demo. `example-status` is a placeholder, not a Slice busin
 
 To configure a workflow, edit a `Workflow` object in `example-workflows.ts` or `demo.ts`. Give every step
 a unique `id`, choose `sendEmail` or `updateGrantStatus`, supply its `inputs`, and
-list prerequisite IDs in `dependsOn`. An empty list means it can start immediately.
-All prerequisites must succeed. Array order does not determine execution order.
+list prerequisite IDs in `dependsOn`, and optionally set `dependencyPolicy`.
+The default is `allSucceeded`. Array order does not determine execution order.
 
 Call `await engine.run(workflow)` to execute it. Invalid definitions reject before
-any action starts; action failures are returned in the result. A run succeeds only
-if every step succeeds, and an empty workflow succeeds.
+any action starts; action failures are returned in the result. A run fails if any
+action fails, even when a recovery branch succeeds. Skipped conditional branches
+do not themselves fail a run. An empty workflow succeeds.
 
 ## Type checking and tests
 
@@ -81,53 +85,156 @@ by execution, not by the TypeScript compiler.
 | --- | --- |
 | TypeScript structures and types | `types.ts`; strict compiler check |
 | Mock email and grant-status actions | `action-handlers.ts`; both log their inputs |
-| User-configurable steps and dependencies | Typed workflow objects with IDs and `dependsOn` lists |
-| Sequential, shared, and multiple dependencies | Scheduler checks each step's prerequisites |
+| User-configurable steps and dependencies | Typed workflow objects with IDs, `dependsOn`, and `dependencyPolicy` |
+| Sequential, shared, and multiple dependencies | Completion counters and a ready queue |
 | Concurrent independent steps | Eligible actions start without awaiting one another |
 | Success/failure tracking | Per-step results plus an aggregate run status |
-| Failures and dependent steps | Failed/skipped prerequisites skip downstream work; independent branches continue |
+| Failures and dependent steps | Explicit success, failure, completion, and first-success policies |
 | Runnable mock workflow | `npm run demo`; includes both assignment examples |
 
-The dependency policy is **all prerequisites must succeed**. Failed actions were
-attempted; skipped actions never started. There are no alternative dependency
-conditions in this version. A function call is the user interface for the exercise;
-NestJS, an HTTP API, and a visual editor are not necessary to configure or run it.
+### Dependency policies
+
+A policy applies to the entire `dependsOn` list for one step:
+
+| Policy | Starts when | Skips when |
+| --- | --- | --- |
+| `allSucceeded` (default) | Every prerequisite succeeds | Any prerequisite fails or is skipped |
+| `onFailure` | Every prerequisite finishes and at least one fails | All finish with no failures; skipped does not count as failed |
+| `always` | Every prerequisite finishes, including failures and skips | Never because of dependency outcomes |
+| `anyOf` | The first prerequisite succeeds | Every prerequisite finishes without a success |
+
+Roots may use `allSucceeded` or `always` and start immediately. `onFailure` and
+`anyOf` require a nonempty dependency list. Policies inspect **direct** prerequisites;
+a skipped step does not carry its ancestor’s failure into `onFailure`.
+`anyOf` starts once and does not cancel its other prerequisites. The run still
+waits for every step to finish. Every definition must be a DAG, even with `anyOf`.
+
+For example, attach a failure notification to a grant update:
+
+```ts
+{
+  id: "notify-failure",
+  type: "sendEmail",
+  inputs: {
+    to: "team@example.com",
+    subject: "Grant update failed",
+    body: "Please investigate.",
+  },
+  dependsOn: ["update-grant"],
+  dependencyPolicy: "onFailure",
+}
+```
+
+Failed actions were attempted; skipped actions never started. A successful
+failure notification does not erase the original action failure. The aggregate
+status is intentionally conservative, while per-step results explain which
+branches succeeded, failed, or were skipped.
 
 Definitions, handlers, and execution state are separate so the same engine can
-run different workflows and the same definition can be reused. `Promise.race`
-wakes the scheduler on individual completions. Concurrency overlaps asynchronous
-waiting; it does not move CPU-heavy work to separate threads.
+run different workflows and the same definition can be reused. A function call
+is the interface for this exercise; NestJS is optional in the task.
+Concurrency overlaps asynchronous waiting; it does not move CPU-heavy work to
+separate threads.
 
-### Scheduling approach and tradeoff
+### Scheduling algorithm
 
-This exercise uses repeated graph scans to keep the dependency rules easy to
-inspect and test. Validation repeatedly removes steps whose prerequisites have
-already been removed. During execution, the scheduler checks pending steps
-against the current states of their prerequisites. This directly expresses both
-readiness and skip propagation, with little additional bookkeeping. The small
-example workflows make this a reasonable tradeoff.
+Validation uses Kahn’s topological algorithm: enqueue roots, decrement direct
+dependents’ prerequisite counts, and reject if some vertices cannot be visited.
 
-The cost is repeated work as workflows grow. For a reverse-ordered chain of `V`
-steps, validation inspects `V + (V - 1) + ... + 1` steps, giving quadratic
-`O(V²)` work. The scheduler also scans the full step array after completions, so
-a sequential chain can require quadratic work regardless of array order. This
-is orchestration overhead, separate from the time spent executing actions.
+Execution builds a reverse adjacency list and tracks unfinished, successful,
+and failed prerequisite counts. Each terminal step adds one completion to a
+queue. Processing that completion updates only its direct dependents and makes
+an O(1) policy decision per edge. Eligible steps enter the ready queue and are
+marked ready immediately, preventing duplicate scheduling. Impossible branches
+are skipped and enter the completion queue themselves, so failure propagation
+is iterative rather than recursive.
 
-For larger workflows, the next optimization would be dependency counts, a map
-from each step to its direct dependents, and a ready queue. On success, only the
-direct dependents' counts would be decremented; reaching zero would enqueue a
-step. With efficient queue and completion handling, graph bookkeeping can take
-`O(V + E)` work, where `E` is the number of dependency links. Validation can use
-the same queue-based topological approach to detect cycles. Execution would also
-need explicit failure propagation and guards against duplicate scheduling or
-skipping. That extra bookkeeping is worth adding when workflow size or profiling
-shows that repeated scans matter; it is deferred here to keep the exercise
-implementation straightforward.
+Handlers start without awaiting each other. Individual completions wake the
+scheduler through a single notification promise; it does not repeatedly attach
+`Promise.race` listeners to every running action. Queues use advancing indices,
+not array shifts. Each step is scheduled or skipped once and each edge is visited
+at most once during execution. Graph bookkeeping takes **O(V + E) time and space**,
+excluding workflow snapshot/input size and action execution time.
+
+Tests include both assignment examples, policy combinations, early `anyOf`
+execution, synchronous failures, isolated concurrent runs, malformed definitions,
+and 10,000-step reverse-ordered success and failure chains.
+
+## Production design for the interview
+
+The following is a proposed extension, not functionality implemented in this
+in-memory exercise.
+
+### Services and storage
+
+Start with an API service and separate worker processes. The API validates and
+versions definitions and creates runs. Workers execute email and grant actions;
+a coordinator advances dependency state after completions. Initially the
+coordinator can be a module in the worker service, rather than another deployment.
+Keep external email delivery behind an adapter, and grant changes behind the
+owning domain service so business validation stays in one place.
+
+Use PostgreSQL as the durable source of truth, with tables for workflow versions,
+runs, step runs, attempts, and an outbox. Store an immutable definition snapshot
+for each run, plus status, timestamps, attempt number, error, and optional output
+references. Keep large documents in object storage and store references in the DB.
+For a first deployment, workers could claim jobs from a DB-backed work queue;
+introduce a managed message queue such as SQS when queue isolation and independent
+scaling justify it. A queue should carry run/step IDs, not be the sole record of
+workflow progress.
+
+Commit a step’s completion, eligible dependent state transitions, and outbox
+messages in one transaction. An outbox dispatcher publishes work; workers claim
+it using conditional state transitions and expiring leases. A unique run/step
+identity and attempt token prevent duplicate scheduling and stale workers from
+committing results. A recovery process finds expired leases and incomplete runs
+after crashes. Dependency decisions must be atomic when multiple parents finish
+concurrently, especially for `anyOf`.
+
+Treat work delivery as at least once. Use a stable idempotency key per logical
+step for external effects, reusing it across attempts. Grant updates can enforce
+that key in the owning service. Email requires provider-side deduplication or
+reconciliation: a crash after sending but before recording success creates an
+ambiguous outcome, so the engine alone cannot promise exactly-once delivery.
+
+### User and API interface
+
+Provide a workflow editor with action forms, prerequisite connections, and a
+policy selector using plain labels such as “all succeed” or “any fails after all
+finish.” Show missing references and cycles before saving; validate again on the
+server. Save edits as new versions so active runs retain their original behavior.
+
+A possible API is `POST /workflows`, `POST /workflows/:id/runs`,
+`GET /runs/:id`, and `GET /runs/:id/events`, with explicit authorization for
+editing definitions and starting runs. Run creation should accept an idempotency
+key. A run view shows graph state, failures, skipped reasons, attempts, and an
+event timeline. Polling is enough initially; server-sent events could provide
+live updates. Restrict access by tenant and role, and redact email/document
+content from logs and errors.
+
+### Useful features and implementation tradeoffs
+
+| Feature | Proposed implementation and key decision |
+| --- | --- |
+| Retries | Per-step maximum attempts, exponential backoff with jitter, and classification of retryable errors. Dependents see failure only after attempts are exhausted. Require idempotent actions before retrying side effects. |
+| Timeouts | Per-attempt deadline and an abort signal passed to handlers. A timeout records an outcome but cannot guarantee an external request stopped; fence late results and reconcile ambiguous effects. |
+| Concurrency limits | Bound ready-queue dispatch locally; use shared quotas for multiple workers and per-tenant/provider limits to avoid flooding downstream services. |
+| Cancellation | Persist cancellation intent, stop dispatching pending work, request cooperative abort of active handlers, and define whether cleanup steps still run. Already completed effects need explicit compensation, not an assumed rollback. |
+| Persistence and recovery | Durable step state, transactional outbox, leases, and restart reconciliation as described above; saving a final result alone cannot resume a crashed run. |
+| Data flow | Versioned output schemas and serializable input bindings to predecessor outputs, checked before dispatch. Define missing-output behavior for skipped/failed parents and which winner supplies `anyOf` inputs. |
+| Timestamps and events | Record start/end times and attempt events; measure durations with a monotonic clock within a process. Persist lifecycle events for audit and expose metrics for queue delay, execution latency, retries, and failures. |
+| Human approval and compensation | Durable waiting states resumed by authorized signals; explicit compensating actions for business effects that must be reversed. |
+
+These are interview design topics from the exercise, not prerequisites for the
+requested mock implementation. A production project should also evaluate a
+durable workflow platform against maintaining a custom coordinator.
 
 ## Current limitations
 
-Execution state is stored in memory. This version handles action failures while
-running, but does not recover workflows after a process crash. It has no retries,
-timeouts, or concurrency limit; an action that never settles can prevent completion.
-Grant status values are not restricted to a business-defined list yet. Email inputs
-are checked for non-empty strings, not deliverability.
+Execution state is in memory and cannot recover after a crash. There are no
+retries, timeouts, concurrency limits, cancellation, or persistence. A handler
+that never settles can prevent run completion. Handlers return `void`; there is
+no output binding, timing metadata, or lifecycle event history. Grant statuses
+are not restricted to a business-defined list, and email inputs are checked for
+nonempty strings, not deliverability. These limitations are explicit and separate
+from the implemented dependency policies and failure handling.

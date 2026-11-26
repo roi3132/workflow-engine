@@ -24,24 +24,41 @@ export class WorkflowEngine {
   }
 
   async run(workflow: Workflow): Promise<WorkflowResult> {
-    // Validate the snapshot we execute, before any handler is called.
-    // Later changes to the caller's object cannot affect this run.
+    // Validate exactly the snapshot we execute before calling any handler.
     const snapshot = structuredClone(workflow);
     validateWorkflow(snapshot);
     const { steps } = snapshot;
+    const byId = new Map(steps.map((step) => [step.id, step]));
+    const states = new Map<string, StepState>(steps.map((step) => [step.id, { status: "pending" }]));
+    const dependents = new Map(steps.map((step) => [step.id, [] as string[]]));
+    const counts = new Map(steps.map((step) => [step.id, {
+      remaining: step.dependsOn.length, succeeded: 0, failed: 0,
+    }]));
+    const ready: string[] = [];
+    const completed: string[] = [];
+    let readyHead = 0;
+    let completedHead = 0;
+    let finished = 0;
+    let wake: (() => void) | undefined;
 
-    // These maps belong to this run, not the engine instance. The same engine
-    // can run the same definition again without reusing previous progress.
-    const states = new Map<string, StepState>(
-      steps.map((step) => [step.id, { status: "pending" }]),
-    );
-    const running = new Map<string, Promise<void>>();
+    const enqueue = (id: string): void => {
+      states.set(id, { status: "ready" });
+      ready.push(id);
+    };
+    for (const step of steps) {
+      if (step.dependsOn.length === 0) enqueue(step.id);
+      for (const dependency of step.dependsOn) dependents.get(dependency)!.push(step.id);
+    }
 
-    // Catch errors here so one failed action does not reject the entire
-    // scheduling loop. Independent branches must still be allowed to finish.
+    const finish = (id: string, result: StepResult): void => {
+      states.set(id, result);
+      finished++;
+      completed.push(id);
+      wake?.();
+      wake = undefined;
+    };
     const execute = async (step: WorkflowStep): Promise<void> => {
       try {
-        // Switching on type also tells TypeScript which input shape to expect.
         switch (step.type) {
           case "sendEmail":
             await this.handlers.sendEmail(step.inputs);
@@ -52,74 +69,77 @@ export class WorkflowEngine {
           default:
             assertNever(step);
         }
-        states.set(step.id, { status: "succeeded" });
+        finish(step.id, { status: "succeeded" });
       } catch (error) {
-        states.set(step.id, {
-          status: "failed",
-          error: formatError(error),
-        });
+        finish(step.id, { status: "failed", error: formatError(error) });
       }
     };
 
-    while (true) {
-      let skippedThisPass = false;
-
-      for (const step of steps) {
-        // A running or finished step must never be launched again.
-        if (states.get(step.id)!.status !== "pending") continue;
-
-        const blockedBy = step.dependsOn.find((id) => {
-          const status = states.get(id)!.status;
-          return status === "failed" || status === "skipped";
-        });
-
-        if (blockedBy !== undefined) {
-          states.set(step.id, {
-            status: "skipped",
-            reason: `Required dependency "${blockedBy}" ${states.get(blockedBy)!.status}.`,
+    while (finished < steps.length) {
+      // A completion touches only direct dependents. Skips join this same
+      // queue, so even a long failure chain propagates without recursion.
+      while (completedHead < completed.length) {
+        const dependency = completed[completedHead++];
+        const status = states.get(dependency)!.status;
+        for (const id of dependents.get(dependency)!) {
+          if (states.get(id)!.status !== "pending") continue;
+          const count = counts.get(id)!;
+          count.remaining--;
+          if (status === "succeeded") count.succeeded++;
+          if (status === "failed") count.failed++;
+          const step = byId.get(id)!;
+          const policy = step.dependencyPolicy ?? "allSucceeded";
+          let eligible = false;
+          let impossible = false;
+          switch (policy) {
+            case "allSucceeded":
+              eligible = count.succeeded === step.dependsOn.length;
+              impossible = status !== "succeeded";
+              break;
+            case "always":
+              eligible = count.remaining === 0;
+              break;
+            case "onFailure":
+              eligible = count.remaining === 0 && count.failed > 0;
+              impossible = count.remaining === 0 && count.failed === 0;
+              break;
+            case "anyOf":
+              eligible = count.succeeded > 0;
+              impossible = count.remaining === 0 && count.succeeded === 0;
+              break;
+          }
+          if (eligible) enqueue(id);
+          else if (impossible) finish(id, {
+            status: "skipped", reason: `Dependency policy "${policy}" was not satisfied.`,
           });
-          skippedThisPass = true;
-          continue;
-        }
-
-        // every() is true for an empty array: roots are immediately eligible.
-        const ready = step.dependsOn.every((id) => states.get(id)!.status === "succeeded");
-        if (ready) {
-          // Mark running BEFORE calling the handler. Do not await here:
-          // the loop must also start other eligible steps without waiting.
-          states.set(step.id, { status: "running" });
-          const task = execute(step).finally(() => running.delete(step.id));
-          running.set(step.id, task);
         }
       }
 
-      // Recheck after skips so they propagate even when a dependent appears
-      // earlier in the array than its prerequisite. Array order is not execution order.
-      if (skippedThisPass) continue;
-
-      if (running.size > 0) {
-        // Wake up after ANY running step finishes, not after a whole batch.
-        // Its dependents can then start while unrelated actions keep running.
-        await Promise.race(running.values());
-        continue;
+      while (readyHead < ready.length) {
+        const id = ready[readyHead++];
+        // Mark before invoking user code; later completions cannot enqueue it again.
+        states.set(id, { status: "running" });
+        void execute(byId.get(id)!);
       }
-
-      // Nothing is running. A validated acyclic workflow must now be finished.
-      const results = new Map<string, StepResult>();
-      for (const [id, state] of states) {
-        if (state.status === "pending" || state.status === "running") {
-          throw new Error(`Scheduler stopped with unfinished step "${id}".`);
-        }
-        results.set(id, state);
-      }
-
-      return {
-        status: [...results.values()].every((result) => result.status === "succeeded")
-          ? "succeeded"
-          : "failed",
-        // fromEntries safely handles any string ID, including "__proto__".
-        steps: Object.fromEntries(results),
-      };
+      if (finished === steps.length) break;
+      // Synchronous handler throws can already have added completions.
+      if (completedHead < completed.length) continue;
+      // One wake-up per completion, without attaching repeated Promise.race
+      // listeners to long-lived actions. All state is local to this run.
+      await new Promise<void>((resolve) => { wake = resolve; });
     }
+
+    const results = new Map<string, StepResult>();
+    for (const [id, state] of states) {
+      if (state.status === "pending" || state.status === "ready" || state.status === "running") {
+        throw new Error(`Scheduler stopped with unfinished step "${id}".`);
+      }
+      results.set(id, state);
+    }
+    return {
+      status: [...results.values()].some((result) => result.status === "failed") ? "failed" : "succeeded",
+      // Safe for arbitrary string IDs, including __proto__.
+      steps: Object.fromEntries(results),
+    };
   }
 }

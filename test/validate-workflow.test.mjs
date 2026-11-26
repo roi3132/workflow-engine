@@ -49,3 +49,21 @@ test("rejects malformed runtime data and action inputs", () => {
     assert.throws(() => validateWorkflow({ steps: [{ ...email("a"), ...patch }] }));
   }
 });
+
+test("validates dependency policies and requires prerequisites for conditional triggers", () => {
+  for (const dependencyPolicy of [null, "unknown", 42, {}, []]) {
+    assert.throws(() => validateWorkflow({ steps: [{ ...email("a"), dependencyPolicy }] }), /dependency policy/);
+  }
+  for (const dependencyPolicy of ["onFailure", "anyOf"]) {
+    assert.throws(() => validateWorkflow({ steps: [{ ...email("a"), dependencyPolicy }] }), /requires dependencies/);
+  }
+  for (const dependencyPolicy of ["allSucceeded", "onFailure", "always", "anyOf"]) {
+    validateWorkflow({ steps: [email("a"), { ...email("b", ["a"]), dependencyPolicy }] });
+  }
+});
+
+test("cycles are invalid even when an anyOf edge could otherwise start a step", () => {
+  assert.throws(() => validateWorkflow({ steps: [
+    email("root"), { ...email("a", ["root", "b"]), dependencyPolicy: "anyOf" }, email("b", ["a"]),
+  ] }), /cycle/);
+});

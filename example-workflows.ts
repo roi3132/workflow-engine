@@ -55,3 +55,33 @@ export const twoEmailsThenGrant: Workflow = {
     },
   ],
 };
+
+// Run this with a failing grant handler to demonstrate recovery and cleanup.
+export const conditionalBranches: Workflow = {
+  steps: [
+    {
+      id: "update-grant", type: "updateGrantStatus", dependsOn: [],
+      inputs: { grantId: "grant-123", status: "example-status" },
+    },
+    {
+      id: "success-email", type: "sendEmail", dependsOn: ["update-grant"],
+      dependencyPolicy: "allSucceeded",
+      inputs: { to: "roi@example.com", subject: "Grant updated", body: "The update succeeded." },
+    },
+    {
+      id: "failure-email", type: "sendEmail", dependsOn: ["update-grant"],
+      dependencyPolicy: "onFailure",
+      inputs: { to: "team@example.com", subject: "Grant update failed", body: "Please investigate." },
+    },
+    {
+      id: "notification-sent", type: "sendEmail", dependsOn: ["success-email", "failure-email"],
+      dependencyPolicy: "anyOf",
+      inputs: { to: "team@example.com", subject: "Notification sent", body: "One notification succeeded." },
+    },
+    {
+      id: "finished-email", type: "sendEmail", dependsOn: ["success-email", "failure-email"],
+      dependencyPolicy: "always",
+      inputs: { to: "team@example.com", subject: "Branches finished", body: "Both branches have settled." },
+    },
+  ],
+};

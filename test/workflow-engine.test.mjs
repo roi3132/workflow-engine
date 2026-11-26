@@ -219,3 +219,102 @@ test("empty runs succeed and repeated concurrent runs have separate state", asyn
   assert.equal(first.steps.__proto__.status, "succeeded");
   assert.notEqual(first.steps, second.steps);
 });
+
+const conditional = (id, dependsOn, dependencyPolicy) => ({
+  ...email(id, dependsOn), dependencyPolicy,
+});
+
+test("anyOf starts on first success, once, while other prerequisites still run", { timeout: 2000 }, async () => {
+  const { engine, gates, started, calls } = controlledEngine(["a", "b", "c"]);
+  const result = engine.run({ steps: [conditional("c", ["a", "b"], "anyOf"), email("a"), email("b")] });
+  gates.get("a").resolve();
+  await started.get("c").promise;
+  assert.deepEqual(calls, ["a", "b", "c"]);
+  gates.get("c").resolve();
+  gates.get("b").resolve();
+  assert.equal((await result).status, "succeeded");
+  assert.equal(calls.filter((id) => id === "c").length, 1);
+});
+
+test("anyOf tolerates an early failure but skips if every prerequisite is unsuccessful", { timeout: 2000 }, async () => {
+  const { engine, gates, started, calls } = controlledEngine(["a", "b", "c", "skipped", "never"]);
+  const result = engine.run({ steps: [
+    email("a"), email("b"), conditional("c", ["a", "b"], "anyOf"),
+    email("skipped", ["a"]), conditional("never", ["a", "skipped"], "anyOf"),
+  ] });
+  gates.get("a").reject(new Error("failed"));
+  await nextTurn();
+  assert.deepEqual(calls, ["a", "b"]);
+  gates.get("b").resolve();
+  await started.get("c").promise;
+  gates.get("c").resolve();
+  const outcome = await result;
+  assert.equal(outcome.steps.c.status, "succeeded");
+  assert.equal(outcome.steps.never.status, "skipped");
+  assert.equal(outcome.status, "failed");
+});
+
+test("onFailure and always wait for all prerequisites, including skipped ones", { timeout: 2000 }, async () => {
+  const { engine, gates, started, calls } = controlledEngine(["a", "b", "skipped", "recover", "cleanup"]);
+  const result = engine.run({ steps: [
+    conditional("cleanup", ["recover", "skipped"], "always"),
+    conditional("recover", ["a", "b"], "onFailure"),
+    email("skipped", ["a"]), email("a"), email("b"),
+  ] });
+  gates.get("a").reject(new Error("failed"));
+  await nextTurn();
+  assert.deepEqual(calls, ["a", "b"]);
+  gates.get("b").resolve();
+  await started.get("recover").promise;
+  assert.equal(calls.includes("cleanup"), false);
+  gates.get("recover").resolve();
+  await started.get("cleanup").promise;
+  gates.get("cleanup").resolve();
+  const outcome = await result;
+  assert.equal(outcome.steps.cleanup.status, "succeeded");
+  assert.equal(outcome.steps.skipped.status, "skipped");
+  assert.equal(outcome.status, "failed"); // Recovery does not erase the original failure.
+});
+
+test("unselected failure branches do not fail a successful run; skipped is not failed", async () => {
+  const calls = [];
+  const engine = new WorkflowEngine({
+    sendEmail: async ({ subject }) => { calls.push(subject); }, updateGrantStatus: async () => {},
+  });
+  const outcome = await engine.run({ steps: [
+    email("a"), conditional("unused", ["a"], "onFailure"),
+    conditional("also-unused", ["unused"], "onFailure"),
+    conditional("cleanup", ["also-unused"], "always"),
+    conditional("root", [], "always"),
+  ] });
+  assert.equal(outcome.status, "succeeded");
+  assert.equal(outcome.steps.unused.status, "skipped");
+  assert.equal(outcome.steps["also-unused"].status, "skipped");
+  assert.deepEqual(calls, ["a", "root", "cleanup"]);
+});
+
+test("explicit allSucceeded waits for every successful prerequisite", { timeout: 2000 }, async () => {
+  const { engine, gates, started, calls } = controlledEngine(["a", "b", "c"]);
+  const result = engine.run({ steps: [email("a"), email("b"), conditional("c", ["a", "b"], "allSucceeded")] });
+  gates.get("a").resolve();
+  await nextTurn();
+  assert.equal(calls.includes("c"), false);
+  gates.get("b").resolve();
+  await started.get("c").promise;
+  gates.get("c").resolve();
+  assert.equal((await result).status, "succeeded");
+});
+
+test("long reverse-ordered chains execute and propagate skips without recursion", { timeout: 5000 }, async () => {
+  for (const fail of [false, true]) {
+    let calls = 0;
+    const engine = new WorkflowEngine({
+      sendEmail: async () => { calls++; if (fail) throw new Error("failed"); },
+      updateGrantStatus: async () => {},
+    });
+    const steps = Array.from({ length: 10000 }, (_, i) => email(String(i), i ? [String(i - 1)] : [])).reverse();
+    const result = await engine.run({ steps });
+    assert.equal(calls, fail ? 1 : steps.length);
+    assert.equal(result.steps["9999"].status, fail ? "skipped" : "succeeded");
+  }
+});

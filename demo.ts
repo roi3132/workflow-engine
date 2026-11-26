@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { sendEmail, updateGrantStatus } from "./action-handlers.ts";
 import { WorkflowEngine } from "./workflow-engine.ts";
-import { threeGrantsThenEmail, twoEmailsThenGrant } from "./example-workflows.ts";
+import { conditionalBranches, threeGrantsThenEmail, twoEmailsThenGrant } from "./example-workflows.ts";
 import type { ActionHandlers, Workflow } from "./types.ts";
 
 // This object is the user's configuration. Dependencies refer to step IDs,
@@ -101,3 +101,6 @@ const failureWorkflow: Workflow = {
 console.log("\nFAILURE EXAMPLE: grant fails; independent email succeeds\n");
 const failingEngine = new WorkflowEngine(demoHandlers(true));
 console.log(JSON.stringify(await failingEngine.run(failureWorkflow), null, 2));
+
+console.log("\nCONDITIONAL EXAMPLE: failure notification, anyOf, and always\n");
+console.log(JSON.stringify(await failingEngine.run(conditionalBranches), null, 2));

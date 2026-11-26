@@ -31,6 +31,14 @@ export function validateWorkflow(value: unknown): asserts value is Workflow {
     if (new Set(step.dependsOn).size !== step.dependsOn.length) {
       throw new Error(`Step "${step.id}" lists the same dependency more than once.`);
     }
+    if (step.dependencyPolicy !== undefined &&
+        !["allSucceeded", "onFailure", "always", "anyOf"].includes(step.dependencyPolicy as string)) {
+      throw new Error(`Step "${step.id}" has an unsupported dependency policy.`);
+    }
+    if (step.dependsOn.length === 0 &&
+        (step.dependencyPolicy === "onFailure" || step.dependencyPolicy === "anyOf")) {
+      throw new Error(`Step "${step.id}" requires dependencies for ${step.dependencyPolicy}.`);
+    }
     if (!isObject(step.inputs)) {
       throw new Error(`Step "${step.id}" must have an inputs object.`);
     }
@@ -65,19 +73,23 @@ export function validateWorkflow(value: unknown): asserts value is Workflow {
     }
   }
 
-  // Repeatedly remove steps whose prerequisites have already been removed.
-  // If any remain, they are trapped in a cycle or depend on one.
-  const remaining = new Map(dependenciesById);
-  while (remaining.size > 0) {
-    let madeProgress = false;
-    for (const [id, dependencies] of remaining) {
-      if (dependencies.every((dependency) => !remaining.has(dependency))) {
-        remaining.delete(id);
-        madeProgress = true;
-      }
+  // Kahn's topological traversal: visit each vertex and edge once.
+  const remaining = new Map([...dependenciesById].map(([id, deps]) => [id, deps.length]));
+  const dependents = new Map([...dependenciesById.keys()].map((id) => [id, [] as string[]]));
+  const queue: string[] = [];
+  for (const [id, dependencies] of dependenciesById) {
+    if (dependencies.length === 0) queue.push(id);
+    for (const dependency of dependencies) dependents.get(dependency)!.push(id);
+  }
+  for (let head = 0; head < queue.length; head++) {
+    for (const id of dependents.get(queue[head])!) {
+      const count = remaining.get(id)! - 1;
+      remaining.set(id, count);
+      if (count === 0) queue.push(id);
     }
-    if (!madeProgress) {
-      throw new Error(`Workflow contains a dependency cycle; blocked steps: ${[...remaining.keys()].join(", ")}.`);
-    }
+  }
+  if (queue.length !== dependenciesById.size) {
+    const blocked = [...remaining].filter(([, count]) => count > 0).map(([id]) => id);
+    throw new Error(`Workflow contains a dependency cycle; blocked steps: ${blocked.join(", ")}.`);
   }
 }

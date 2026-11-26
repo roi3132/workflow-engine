@@ -3,11 +3,14 @@ export type Workflow = {
   steps: WorkflowStep[];
 };
 
+export type DependencyPolicy = "allSucceeded" | "onFailure" | "always" | "anyOf";
+
 type BaseStep = {
   id: string;
-  // Every listed step must succeed before this step can start.
-  // An empty array means the step can start immediately.
+  // Direct prerequisites; array order does not control execution order.
   dependsOn: string[];
+  // Defaults to allSucceeded. onFailure and anyOf require dependencies.
+  dependencyPolicy?: DependencyPolicy;
 };
 
 export type SendEmailInputs = {
@@ -44,6 +47,7 @@ export type WorkflowStep = SendEmailStep | UpdateGrantStatusStep;
 // State belongs to one execution, separate from the reusable definition.
 export type StepState =
   | { status: "pending" }
+  | { status: "ready" }
   | { status: "running" }
   | StepResult;
 
@@ -54,7 +58,8 @@ export type StepResult =
 
 // Returned once every step has succeeded, failed, or been skipped.
 export type WorkflowResult = {
-  // Succeeded only if every step succeeded; an empty workflow succeeds.
+  // Failed if any action failed, even if a recovery step succeeded.
+  // Unselected conditional branches are skipped and do not fail the run.
   status: "succeeded" | "failed";
   steps: Record<string, StepResult>;
 };
