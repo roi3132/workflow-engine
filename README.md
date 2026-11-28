@@ -1,7 +1,8 @@
 # Slice workflow engine
 
 A small TypeScript workflow engine with mock email and grant-status actions.
-Users choose each step’s action, prerequisites, and dependency policy. Independent
+Users choose each step’s action, prerequisites, and dependency policy or individual
+dependency conditions. Independent
 steps run concurrently; failures are recorded and conditional branches determine
 which downstream steps run.
 
@@ -9,13 +10,13 @@ which downstream steps run.
 
 ```mermaid
 flowchart TD
-    Definition["Workflow definition<br/>Steps, inputs, dependencies, policies"]
+    Definition["Workflow definition<br/>Steps, inputs, dependencies, conditions"]
     Validation["Validation<br/>Check inputs, references, and cycles"]
 
     subgraph Engine["Workflow engine — in memory"]
         Scheduler["Scheduler<br/>Update counters and evaluate policies"]
         Ready["Ready queue<br/>Start eligible steps concurrently"]
-        Completion["Execution state and completion queue<br/>Record success, failure, or skip"]
+        Completion["Execution state and completion queue<br/>Record success, failure, block, or skip"]
     end
 
     Email["Mock email handler"]
@@ -29,7 +30,7 @@ flowchart TD
     Ready --> Grant
     Email -->|Success or failure| Completion
     Grant -->|Success or failure| Completion
-    Scheduler -->|Skip impossible branches| Completion
+    Scheduler -->|Block or skip impossible branches| Completion
     Completion -->|Update direct dependents| Scheduler
     Completion -->|All steps finished| Result
 ```
@@ -62,18 +63,21 @@ lockfile with the project.
 npm run demo
 ```
 
-The demo runs five workflows using mock actions only:
+The demo runs six workflows using mock actions only:
 
 1. Three concurrent grant updates → one email, waiting for all three updates.
 2. Two concurrent emails → one grant update, waiting for both emails.
 3. Email Roi → update a grant → email Roi and Einav concurrently.
 4. The same chain with a simulated grant-update failure, plus an independent
-   email. The two dependent emails are skipped, and the independent email succeeds.
+   email. The two dependent emails are blocked, and the independent email succeeds.
 5. A failed grant update selects a failure email; `anyOf` and `always` demonstrate
    notification and completion branches.
+6. A succeeds and B fails: a mixed condition selects a notification, and a blocked
+   follow-up triggers a separate failure-or-block alert.
 
 Each example first prints every step’s ID, action, prerequisites, and dependency
-policy, followed by execution logs and the result (including skipped steps).
+policy or conditions, followed by execution logs and the result (including blocked
+and skipped steps).
 
 Short simulated delays make overlapping actions visible: both final emails print
 `START` before either prints `DONE` in the success example. Each run prints its
@@ -84,6 +88,8 @@ To configure a workflow, edit a `Workflow` object in `example-workflows.ts` or `
 a unique `id`, choose `sendEmail` or `updateGrantStatus`, supply its `inputs`, and
 list prerequisite IDs in `dependsOn`, and optionally set `dependencyPolicy`.
 The default is `allSucceeded`. Array order does not determine execution order.
+Alternatively, use `{ stepId, accepts }` dependencies with `combine: "all"` to
+specify a different set of accepted outcomes for each prerequisite.
 
 Call `await engine.run(workflow)` to execute it. Invalid definitions reject before
 any action starts; action failures are returned in the result. A run fails if any
@@ -127,27 +133,30 @@ by execution, not by the TypeScript compiler.
 | --- | --- |
 | TypeScript structures and types | `types.ts`; strict compiler check |
 | Mock email and grant-status actions | `action-handlers.ts`; both log their inputs |
-| User-configurable steps and dependencies | Typed workflow objects with IDs, `dependsOn`, and `dependencyPolicy` |
+| User-configurable steps and dependencies | Typed workflow objects with IDs and either a dependency policy or per-dependency conditions |
 | Sequential, shared, and multiple dependencies | Completion counters and a ready queue |
 | Concurrent independent steps | Eligible actions start without awaiting one another |
 | Success/failure tracking | Per-step results plus an aggregate run status |
-| Failures and dependent steps | Explicit success, failure, completion, and first-success policies |
+| Failures and dependent steps | Explicit policies and conditions, with separate failure, blocking, and unselected-branch outcomes |
 | Runnable mock workflow | `npm run demo`; includes both assignment examples |
 
 ### Dependency policies
 
-A policy applies to the entire `dependsOn` list for one step:
+A legacy policy applies to the entire string `dependsOn` list for one step.
+These definitions retain their execution timing; a failure preventing success
+now produces `blocked` instead of `skipped`:
 
-| Policy | Starts when | Skips when |
+| Policy | Starts when | Does not run when |
 | --- | --- | --- |
-| `allSucceeded` (default) | Every prerequisite succeeds | Any prerequisite fails or is skipped |
-| `onFailure` | Every prerequisite finishes and at least one fails | All finish with no failures; skipped does not count as failed |
-| `always` | Every prerequisite finishes, including failures and skips | Never because of dependency outcomes |
-| `anyOf` | The first prerequisite succeeds | Every prerequisite finishes without a success |
+| `allSucceeded` (default) | Every prerequisite succeeds | First non-success: `blocked` for failed/blocked; `skipped` for skipped |
+| `onFailure` | Every prerequisite finishes and at least one fails | `skipped` if all finish with no direct failures; blocked/skipped do not count as failed |
+| `always` | Every prerequisite finishes, including failures, blocks, and skips | Never because of dependency outcomes |
+| `anyOf` | The first prerequisite succeeds | After all finish without a success: `blocked` if any failed/blocked, otherwise `skipped` |
 
 Roots may use `allSucceeded` or `always` and start immediately. `onFailure` and
 `anyOf` require a nonempty dependency list. Policies inspect **direct** prerequisites;
-a skipped step does not carry its ancestor’s failure into `onFailure`.
+a blocked step does not carry its ancestor’s failure into `onFailure`. Use explicit
+`accepts: ["failed", "blocked"]` conditions for alerts that cover both outcomes.
 `anyOf` starts once and does not cancel its other prerequisites. The run still
 waits for every step to finish. Every definition must be a DAG, even with `anyOf`.
 
@@ -167,10 +176,55 @@ For example, attach a failure notification to a grant update:
 }
 ```
 
-Failed actions were attempted; skipped actions never started. A successful
-failure notification does not erase the original action failure. The aggregate
-status is intentionally conservative, while per-step results explain which
-branches succeeded, failed, or were skipped.
+### Per-dependency conditions
+
+For “A succeeded AND B failed,” use:
+
+```ts
+dependsOn: [
+  { stepId: "A", accepts: ["succeeded"] },
+  { stepId: "B", accepts: ["failed"] },
+],
+combine: "all",
+```
+
+Every condition must match; any one listed status satisfies that dependency.
+Accepted statuses are `succeeded`, `failed`, `blocked`, and `skipped`.
+Conditions require `combine: "all"` and cannot mix with string dependencies or
+`dependencyPolicy`. An empty list starts immediately. Both forms undergo the
+same ID and cycle validation. See `failureAwareDependencies` in
+`example-workflows.ts` for a complete example.
+
+To notify when B failed **or could not run because of a prior failure**, use:
+
+```ts
+dependsOn: [{ stepId: "B", accepts: ["failed", "blocked"] }],
+combine: "all",
+```
+
+### Failure, blocking, and skipping
+
+- `failed`: the action was attempted and threw or rejected.
+- `blocked`: a dependency failed or was blocked, and its rejected outcome
+  prevented a success condition from matching. `blockedBy` names the direct
+  dependency; follow that step's result to trace the original failure.
+- `skipped`: the branch condition did not match, without that success-blocking
+  cause. For example, a failure-only branch after a successful action is skipped.
+
+For explicit conditions and `allSucceeded`, the first incompatible completion
+settles the step permanently. Rejected failed/blocked outcomes produce `blocked`
+only if success was accepted; other mismatches produce `skipped`. Completion order
+can therefore determine the recorded outcome when multiple conditions reject.
+For `anyOf`, `blockedBy` is the first failed/blocked prerequisite when none succeeds.
+
+Blocking propagates through success dependencies. Unselected failure branches
+and their ordinary descendants remain skipped, avoiding false failure/block alerts.
+An alert or recovery that accepts a blocked result can run and unblock its own
+success dependencies by succeeding.
+
+Blocked and skipped actions never started. A successful failure notification
+does not erase the original action failure. The aggregate run fails if any
+action failed, while per-step results distinguish all four terminal outcomes.
 
 Definitions, handlers, and execution state are separate so the same engine can
 run different workflows and the same definition can be reused. A function call
@@ -183,12 +237,15 @@ separate threads.
 Validation uses Kahn’s topological algorithm: enqueue roots, decrement direct
 dependents’ prerequisite counts, and reject if some vertices cannot be visited.
 
-Execution builds a reverse adjacency list and tracks unfinished, successful,
-and failed prerequisite counts. Each terminal step adds one completion to a
+Execution builds a reverse adjacency list with accepted statuses on every edge.
+String dependencies accept failures for `onFailure` and successes otherwise;
+explicit conditions provide their own statuses. The scheduler tracks remaining
+and matched prerequisite counts, plus the first blocking dependency. `always`
+uses only the remaining count. Each terminal step adds one completion to a
 queue. Processing that completion updates only its direct dependents and makes
 an O(1) policy decision per edge. Eligible steps enter the ready queue and are
 marked ready immediately, preventing duplicate scheduling. Impossible branches
-are skipped and enter the completion queue themselves, so failure propagation
+are blocked or skipped and enter the completion queue themselves, so failure propagation
 is iterative rather than recursive.
 
 Handlers start without awaiting each other. Individual completions wake the
@@ -199,8 +256,10 @@ at most once during execution. Graph bookkeeping takes **O(V + E) time and space
 excluding workflow snapshot/input size and action execution time.
 
 Tests include both assignment examples, policy combinations, early `anyOf`
-execution, synchronous failures, isolated concurrent runs, malformed definitions,
-and 10,000-step reverse-ordered success and failure chains.
+execution, mixed dependency outcomes in both completion orders, failure/block
+alerts, unselected branches without false alerts, synchronous failures, isolated
+concurrent runs, malformed definitions, and 10,000-step reverse-ordered chains
+using both dependency forms.
 
 ## Production design for the interview
 
@@ -243,13 +302,13 @@ ambiguous outcome, so the engine alone cannot promise exactly-once delivery.
 
 Provide a workflow editor with action forms, prerequisite connections, and a
 policy selector using plain labels such as “all succeed” or “any fails after all
-finish.” Show missing references and cycles before saving; validate again on the
+finish,” with an advanced option for individual dependency outcomes. Show missing references and cycles before saving; validate again on the
 server. Save edits as new versions so active runs retain their original behavior.
 
 A possible API is `POST /workflows`, `POST /workflows/:id/runs`,
 `GET /runs/:id`, and `GET /runs/:id/events`, with explicit authorization for
 editing definitions and starting runs. Run creation should accept an idempotency
-key. A run view shows graph state, failures, skipped reasons, attempts, and an
+key. A run view shows graph state, failures, blocked/skipped reasons, attempts, and an
 event timeline. Polling is enough initially; server-sent events could provide
 live updates. Restrict access by tenant and role, and redact email/document
 content from logs and errors.

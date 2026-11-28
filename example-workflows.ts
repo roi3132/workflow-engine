@@ -85,3 +85,35 @@ export const conditionalBranches: Workflow = {
     },
   ],
 };
+
+// A and B are independent. The mixed branch needs A to succeed AND B to fail.
+// The alert also covers work that could not start because B failed.
+export const failureAwareDependencies: Workflow = {
+  steps: [
+    {
+      id: "A", type: "sendEmail", dependsOn: [],
+      inputs: { to: "roi@example.com", subject: "Preparation complete", body: "The preparation succeeded." },
+    },
+    {
+      id: "B", type: "updateGrantStatus", dependsOn: [],
+      inputs: { grantId: "grant-123", status: "example-status" },
+    },
+    {
+      id: "mixed-branch", type: "sendEmail", combine: "all",
+      dependsOn: [
+        { stepId: "A", accepts: ["succeeded"] },
+        { stepId: "B", accepts: ["failed"] },
+      ],
+      inputs: { to: "team@example.com", subject: "Prepared, but update failed", body: "A succeeded and B failed." },
+    },
+    {
+      id: "after-update", type: "sendEmail", dependsOn: ["B"],
+      inputs: { to: "roi@example.com", subject: "Grant updated", body: "The update succeeded." },
+    },
+    {
+      id: "failure-or-block-alert", type: "sendEmail", combine: "all",
+      dependsOn: [{ stepId: "after-update", accepts: ["failed", "blocked"] }],
+      inputs: { to: "team@example.com", subject: "Follow-up failed or was blocked", body: "Check the follow-up and its prerequisites." },
+    },
+  ],
+};

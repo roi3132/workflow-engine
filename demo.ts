@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { sendEmail, updateGrantStatus } from "./action-handlers.ts";
 import { WorkflowEngine } from "./workflow-engine.ts";
-import { conditionalBranches, threeGrantsThenEmail, twoEmailsThenGrant } from "./example-workflows.ts";
+import { conditionalBranches, failureAwareDependencies, threeGrantsThenEmail, twoEmailsThenGrant } from "./example-workflows.ts";
 import type { ActionHandlers, Workflow } from "./types.ts";
 
 // This object is the user's configuration. Dependencies refer to step IDs,
@@ -79,15 +79,17 @@ async function runDemo(title: string, definition: Workflow, engine: WorkflowEngi
       : `grant update: ${step.inputs.grantId}`;
     const dependency = step.dependsOn.length === 0
       ? "no dependencies — can start immediately"
-      : `depends on [${step.dependsOn.join(", ")}]`;
+      : `depends on [${step.dependsOn.map((dependency) => typeof dependency === "string"
+        ? dependency : `${dependency.stepId}: ${dependency.accepts.join(" or ")}`).join(", ")}]`;
     console.log(`  ${step.id} (${action})`);
-    console.log(`    ${dependency}; policy: ${step.dependencyPolicy ?? "allSucceeded"}`);
+    console.log(`    ${dependency}; ${step.combine === "all"
+      ? "all conditions must match" : `policy: ${step.dependencyPolicy ?? "allSucceeded"}`}`);
   }
   console.log("\nPolicies: allSucceeded = all succeed; onFailure = all finish and at least one fails;");
   console.log("          always = all finish, whatever their outcome; anyOf = at least one succeeds.");
   console.log("\nEXECUTION:");
   const result = await engine.run(definition);
-  console.log("\nRESULT (including skipped steps):");
+  console.log("\nRESULT (including blocked and skipped steps):");
   console.log(JSON.stringify(result, null, 2));
 }
 
@@ -99,7 +101,7 @@ await runDemo("ASSIGNMENT EXAMPLE 2: two emails → one grant", twoEmailsThenGra
 await runDemo("SUCCESS EXAMPLE: Roi → grant → Roi and Einav", workflow, engine);
 
 // An independent branch should still succeed when the grant update fails.
-// Both emails that depend on the grant update will instead be skipped.
+// Both emails that depend on the grant update will instead be blocked.
 const failureWorkflow: Workflow = {
   steps: [
     ...workflow.steps,
@@ -120,3 +122,5 @@ const failingEngine = new WorkflowEngine(demoHandlers(true));
 await runDemo("FAILURE EXAMPLE: grant fails; independent email succeeds", failureWorkflow, failingEngine);
 
 await runDemo("CONDITIONAL EXAMPLE: failure notification, anyOf, and always", conditionalBranches, failingEngine);
+
+await runDemo("CONDITION EXAMPLE: A succeeds, B fails; blocked follow-up triggers an alert", failureAwareDependencies, failingEngine);

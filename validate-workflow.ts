@@ -1,4 +1,4 @@
-import type { Workflow } from "./types.ts";
+import type { DependencyCondition, Workflow } from "./types.ts";
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -6,6 +6,13 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
+}
+
+function isDependencyCondition(value: unknown): value is DependencyCondition {
+  if (!isObject(value) || !isNonEmptyString(value.stepId) || !Array.isArray(value.accepts)) return false;
+  return value.accepts.length > 0 &&
+    new Set(value.accepts).size === value.accepts.length &&
+    [...value.accepts].every((status) => ["succeeded", "failed", "blocked", "skipped"].includes(status));
 }
 
 // TypeScript checks code during development. This checks actual runtime data.
@@ -25,10 +32,32 @@ export function validateWorkflow(value: unknown): asserts value is Workflow {
     if (dependenciesById.has(step.id)) {
       throw new Error(`Duplicate step ID: "${step.id}".`);
     }
-    if (!Array.isArray(step.dependsOn) || !step.dependsOn.every(isNonEmptyString)) {
-      throw new Error(`Step "${step.id}" must have a dependsOn array of non-empty strings.`);
+    if (!Array.isArray(step.dependsOn)) {
+      throw new Error(`Step "${step.id}" must have a dependsOn array.`);
     }
-    if (new Set(step.dependsOn).size !== step.dependsOn.length) {
+    const dependencies: string[] = [];
+    if (step.combine !== undefined) {
+      if (step.combine !== "all") {
+        throw new Error(`Step "${step.id}" has an unsupported dependency combine mode.`);
+      }
+      if (step.dependencyPolicy !== undefined) {
+        throw new Error(`Step "${step.id}" cannot combine dependency conditions with a dependency policy.`);
+      }
+    }
+    for (const dependency of step.dependsOn) {
+      if (step.combine === "all") {
+        if (!isDependencyCondition(dependency)) {
+          throw new Error(`Step "${step.id}" requires dependency conditions with a stepId and unique terminal accepts statuses.`);
+        }
+        dependencies.push(dependency.stepId);
+      } else {
+        if (!isNonEmptyString(dependency)) {
+          throw new Error(`Step "${step.id}" requires string dependencies, or conditions with combine "all".`);
+        }
+        dependencies.push(dependency);
+      }
+    }
+    if (new Set(dependencies).size !== dependencies.length) {
       throw new Error(`Step "${step.id}" lists the same dependency more than once.`);
     }
     if (step.dependencyPolicy !== undefined &&
@@ -58,7 +87,7 @@ export function validateWorkflow(value: unknown): asserts value is Workflow {
         throw new Error(`Step "${step.id}" has an unsupported action type.`);
     }
 
-    dependenciesById.set(step.id, step.dependsOn);
+    dependenciesById.set(step.id, dependencies);
   }
 
   // Only check references once all IDs are known.

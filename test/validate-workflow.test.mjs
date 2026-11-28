@@ -67,3 +67,47 @@ test("cycles are invalid even when an anyOf edge could otherwise start a step", 
     email("root"), { ...email("a", ["root", "b"]), dependencyPolicy: "anyOf" }, email("b", ["a"]),
   ] }), /cycle/);
 });
+
+const condition = (stepId, accepts = ["succeeded"]) => ({ stepId, accepts });
+const all = (id, dependsOn) => ({ ...email(id, dependsOn), combine: "all" });
+
+test("accepts per-dependency terminal conditions and an empty all root", () => {
+  const workflow = { steps: [
+    all("join", [condition("a"), condition("b", ["failed", "blocked", "skipped"])]),
+    email("a"), all("b", []),
+  ] };
+  const original = structuredClone(workflow);
+  validateWorkflow(workflow);
+  assert.deepEqual(workflow, original);
+});
+
+test("rejects ambiguous dependency modes and malformed conditions", () => {
+  const invalid = [
+    { dependsOn: [condition("a")] },
+    { dependsOn: ["a"], combine: "all" },
+    { dependsOn: [condition("a"), "b"], combine: "all" },
+    ...[null, "any", "unknown", 42, {}].map((combine) => ({ dependsOn: [], combine })),
+    ...["allSucceeded", "onFailure", "always", "anyOf"].map((dependencyPolicy) => ({
+      dependsOn: [condition("a")], combine: "all", dependencyPolicy,
+    })),
+    ...[null, {}, { stepId: " " }, { stepId: 42, accepts: ["failed"] },
+      condition("a", []), condition("a", "succeeded"), condition("a", null),
+      condition("a", ["succeeded", "succeeded"]), condition("a", new Array(1)),
+      ...["pending", "ready", "running", "unknown", null, 42, {}].map((status) => condition("a", [status])),
+    ].map((dependency) => ({ dependsOn: [dependency], combine: "all" })),
+  ];
+  for (const patch of invalid) {
+    assert.throws(() => validateWorkflow({ steps: [email("a"), email("b"), { ...email("c"), ...patch }] }));
+  }
+});
+
+test("condition edges participate in duplicate, reference, and cycle validation", () => {
+  assert.throws(() => validateWorkflow({ steps: [
+    email("a"), all("b", [condition("a"), condition("a", ["failed"])]),
+  ] }), /more than once/);
+  assert.throws(() => validateWorkflow({ steps: [all("a", [condition("missing")])] }), /missing step/);
+  assert.throws(() => validateWorkflow({ steps: [all("a", [condition("a")])] }), /itself/);
+  assert.throws(() => validateWorkflow({ steps: [
+    email("independent"), all("a", [condition("b", ["failed"])]), email("b", ["a"]),
+  ] }), /cycle/);
+});

@@ -5,13 +5,28 @@ export type Workflow = {
 
 export type DependencyPolicy = "allSucceeded" | "onFailure" | "always" | "anyOf";
 
-type BaseStep = {
-  id: string;
+export type DependencyStatus = StepResult["status"];
+
+export type DependencyCondition = {
+  stepId: string;
+  // At least one terminal outcome; pending/running are never conditions.
+  accepts: DependencyStatus[];
+};
+
+type StepDependencies = {
   // Direct prerequisites; array order does not control execution order.
   dependsOn: string[];
   // Defaults to allSucceeded. onFailure and anyOf require dependencies.
   dependencyPolicy?: DependencyPolicy;
+  combine?: never;
+} | {
+  dependsOn: DependencyCondition[];
+  // Every dependency must finish with one of its accepted outcomes.
+  combine: "all";
+  dependencyPolicy?: never;
 };
+
+type BaseStep = { id: string } & StepDependencies;
 
 export type SendEmailInputs = {
   to: string;
@@ -54,9 +69,11 @@ export type StepState =
 export type StepResult =
   | { status: "succeeded" }
   | { status: "failed"; error: string }
+  // blockedBy names a direct dependency; follow its result to find the failure.
+  | { status: "blocked"; reason: string; blockedBy: string }
   | { status: "skipped"; reason: string };
 
-// Returned once every step has succeeded, failed, or been skipped.
+// Returned once every step has succeeded, failed, been blocked, or been skipped.
 export type WorkflowResult = {
   // Failed if any action failed, even if a recovery step succeeded.
   // Unselected conditional branches are skipped and do not fail the run.

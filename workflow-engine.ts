@@ -1,6 +1,6 @@
 import { sendEmail, updateGrantStatus } from "./action-handlers.ts";
 import { validateWorkflow } from "./validate-workflow.ts";
-import type { ActionHandlers, StepResult, StepState, Workflow, WorkflowResult, WorkflowStep } from "./types.ts";
+import type { ActionHandlers, DependencyStatus, StepResult, StepState, Workflow, WorkflowResult, WorkflowStep } from "./types.ts";
 
 export type { ActionHandlers } from "./types.ts";
 
@@ -30,12 +30,15 @@ export class WorkflowEngine {
     const { steps } = snapshot;
     const byId = new Map(steps.map((step) => [step.id, step]));
     const states = new Map<string, StepState>(steps.map((step) => [step.id, { status: "pending" }]));
-    const dependents = new Map(steps.map((step) => [step.id, [] as string[]]));
+    const dependents = new Map(steps.map((step) => [step.id, [] as {
+      id: string; accepts: DependencyStatus[];
+    }[]]));
     const counts = new Map(steps.map((step) => [step.id, {
-      remaining: step.dependsOn.length, succeeded: 0, failed: 0,
+      remaining: step.dependsOn.length, matched: 0,
+      blockedBy: undefined as string | undefined,
     }]));
     const ready: string[] = [];
-    const completed: string[] = [];
+    const completed: { id: string; result: StepResult }[] = [];
     let readyHead = 0;
     let completedHead = 0;
     let finished = 0;
@@ -47,13 +50,20 @@ export class WorkflowEngine {
     };
     for (const step of steps) {
       if (step.dependsOn.length === 0) enqueue(step.id);
-      for (const dependency of step.dependsOn) dependents.get(dependency)!.push(step.id);
+      // Policies count failures for onFailure, successes otherwise. Explicit
+      // conditions supply their own accepted outcomes; scheduling is shared.
+      const defaultAccepts: DependencyStatus[] = step.dependencyPolicy === "onFailure" ? ["failed"] : ["succeeded"];
+      for (const dependency of step.dependsOn) {
+        const { stepId, accepts } = typeof dependency === "string"
+          ? { stepId: dependency, accepts: defaultAccepts } : dependency;
+        dependents.get(stepId)!.push({ id: step.id, accepts });
+      }
     }
 
     const finish = (id: string, result: StepResult): void => {
       states.set(id, result);
       finished++;
-      completed.push(id);
+      completed.push({ id, result });
       wake?.();
       wake = undefined;
     };
@@ -76,42 +86,54 @@ export class WorkflowEngine {
     };
 
     while (finished < steps.length) {
-      // A completion touches only direct dependents. Skips join this same
+      // A completion touches only direct dependents. Blocks/skips join this same
       // queue, so even a long failure chain propagates without recursion.
       while (completedHead < completed.length) {
-        const dependency = completed[completedHead++];
-        const status = states.get(dependency)!.status;
-        for (const id of dependents.get(dependency)!) {
+        const { id: dependency, result: { status } } = completed[completedHead++];
+        for (const { id, accepts } of dependents.get(dependency)!) {
           if (states.get(id)!.status !== "pending") continue;
           const count = counts.get(id)!;
           count.remaining--;
-          if (status === "succeeded") count.succeeded++;
-          if (status === "failed") count.failed++;
+          const matched = accepts.includes(status);
+          if (matched) count.matched++;
+          // A rejected failure blocks a success condition. A failure condition
+          // that does not match is simply an unselected branch.
+          if (!matched && (status === "failed" || status === "blocked") &&
+              accepts.includes("succeeded")) {
+            count.blockedBy ??= dependency;
+          }
           const step = byId.get(id)!;
           const policy = step.dependencyPolicy ?? "allSucceeded";
           let eligible = false;
           let impossible = false;
           switch (policy) {
             case "allSucceeded":
-              eligible = count.succeeded === step.dependsOn.length;
-              impossible = status !== "succeeded";
+              // Also handles explicit conditions: all edges must match.
+              eligible = count.matched === step.dependsOn.length;
+              impossible = !matched;
               break;
             case "always":
               eligible = count.remaining === 0;
               break;
             case "onFailure":
-              eligible = count.remaining === 0 && count.failed > 0;
-              impossible = count.remaining === 0 && count.failed === 0;
+              eligible = count.remaining === 0 && count.matched > 0;
+              impossible = count.remaining === 0 && count.matched === 0;
               break;
             case "anyOf":
-              eligible = count.succeeded > 0;
-              impossible = count.remaining === 0 && count.succeeded === 0;
+              eligible = count.matched > 0;
+              impossible = count.remaining === 0 && count.matched === 0;
               break;
           }
           if (eligible) enqueue(id);
-          else if (impossible) finish(id, {
-            status: "skipped", reason: `Dependency policy "${policy}" was not satisfied.`,
-          });
+          else if (impossible) {
+            const { blockedBy } = count;
+            const reason = step.combine === "all"
+              ? `Dependency "${dependency}" finished with unaccepted status "${status}".`
+              : `Dependency policy "${policy}" was not satisfied.`;
+            finish(id, blockedBy === undefined
+              ? { status: "skipped", reason }
+              : { status: "blocked", reason, blockedBy });
+          }
         }
       }
 
