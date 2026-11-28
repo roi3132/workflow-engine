@@ -126,6 +126,22 @@ by execution, not by the TypeScript compiler.
 - `demo.ts`: runnable success and failure examples with simulated delays.
 - `example-workflows.ts`: both example dependency patterns from the assignment.
 - `test/`: validation and engine tests, including the Roi email → grant update → Roi and Einav emails example.
+- [Development Process and AI Collaboration](DEVELOPMENT_PROCESS.md): summarizes the questions, design decisions, tradeoffs, and use of Codex throughout the assignment.
+
+## Development process and AI collaboration
+
+I included [DEVELOPMENT_PROCESS.md](DEVELOPMENT_PROCESS.md) to give reviewers
+context about how I approached the assignment and how the solution evolved.
+It follows the questions I asked about concurrency, graph scheduling, failure
+handling, and implementation scope, alongside the decisions we made in response.
+It also describes why we revisited the scheduler, distinguished blocked steps
+from skipped branches, and simplified the code after adding functionality.
+
+I used Codex for explanations, implementation, code review, and testing. The
+document records how I guided that work through questions, concrete examples,
+and challenges to the proposed behavior and complexity. It includes a
+consolidated working prompt; the questions and prompt are retrospective
+paraphrases, rather than a verbatim conversation transcript.
 
 ## Assignment coverage and design choices
 
